@@ -38,13 +38,87 @@ import {
 	createReadToolDefinition,
 	createWriteToolDefinition,
 	highlightCode,
+	keyHint,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import * as prettierBabel from "prettier/plugins/babel";
 import * as prettierEstree from "prettier/plugins/estree";
 import { format as prettierFormat } from "prettier/standalone";
+import { parse as parseBash, type PipelineNode, type Statement } from "unbash";
 
 const CODEMODE_TOOL_NAME = "codemode";
+const BASH_LINE_WIDTH = 80;
+const BASH_COLLAPSED_LINES = 5;
+const BASH_INDENT = "  ";
+
+/** One displayed line of a bash command. `start` marks the first line of a top-level statement. */
+export interface BashLine {
+	text: string;
+	start: boolean;
+}
+
+/**
+ * Lay out a bash command for display. The command is parsed with unbash, and each line is a
+ * slice of the original source at AST node bounds, so quotes, escapes, redirects, and compound
+ * commands stay as written.
+ *
+ * A one-line command that is wider than the limit is split:
+ * - Each top-level statement goes on its own line (`;` becomes a line break).
+ * - `&&` and `||` end the line, and the next command is indented (shfmt style).
+ * - A pipeline that is still wider than the limit splits after each `|`.
+ *
+ * Commands that fit the width or already have line breaks keep their text. Their lines are
+ * marked where a top-level statement starts. Commands that do not parse mark only the first line.
+ */
+export function formatBashCommand(command: string, width = BASH_LINE_WIDTH): BashLine[] {
+	const script = parseBash(command);
+	const parsed = !script.errors?.length && script.commands.length > 0;
+	if (command.length <= width || command.includes("\n")) {
+		return markStatementLines(command, parsed ? script.commands : []);
+	}
+	if (!parsed) return [{ text: command, start: true }];
+	// unbash drops comments. Keep the raw command if any text other than separators follows the last statement.
+	const last = script.commands[script.commands.length - 1];
+	if (!/^[\s;&]*$/.test(command.slice(last.end))) return [{ text: command, start: true }];
+	return script.commands.flatMap((statement) =>
+		layoutStatement(command, statement, width).map((text, index) => ({ text, start: index === 0 })),
+	);
+}
+
+/** Split on line breaks, and mark each line whose first non-space character starts a top-level statement. */
+function markStatementLines(command: string, statements: readonly Statement[]): BashLine[] {
+	const starts = new Set(statements.map((statement) => statement.pos));
+	let offset = 0;
+	return command.split("\n").map((text, index) => {
+		const firstChar = offset + text.length - text.trimStart().length;
+		offset += text.length + 1;
+		return { text, start: index === 0 || starts.has(firstChar) };
+	});
+}
+
+function layoutStatement(source: string, statement: Statement, width: number): string[] {
+	const node = statement.command;
+	const items = node.type === "AndOr" ? node.commands : [node];
+	const operators = node.type === "AndOr" ? node.operators : [];
+	const lines = items.flatMap((item, index) => {
+		const itemLines = layoutPipeline(source, item, index === 0 ? "" : BASH_INDENT, width);
+		const operator = operators[index];
+		if (operator) itemLines[itemLines.length - 1] += ` ${operator}`;
+		return itemLines;
+	});
+	if (statement.background) lines[lines.length - 1] += " &";
+	return lines;
+}
+
+function layoutPipeline(source: string, node: PipelineNode, indent: string, width: number): string[] {
+	const line = indent + source.slice(node.pos, node.end);
+	if (node.type !== "Pipeline" || line.length <= width) return [line];
+	return node.commands.map((command, index) => {
+		const text = (index === 0 ? indent : indent + BASH_INDENT) + source.slice(command.pos, command.end);
+		const operator = node.operators[index];
+		return operator ? `${text} ${operator}` : text;
+	});
+}
 
 /**
  * Pretty-print a codemode script for display. The babel parser accepts top-level
@@ -190,13 +264,25 @@ export default function (pi: ExtensionAPI) {
 				state.startedAt = Date.now();
 				state.endedAt = undefined;
 			}
-			let text = theme.fg("toolTitle", theme.bold("$ "));
-			// Truncate BEFORE highlighting, so the slice never cuts ANSI escape sequences.
-			const raw =
-				context.expanded || args.command.length <= 80 ? args.command : `${args.command.slice(0, 77)}...`;
-			text += highlightCode(raw, "bash").join("\n");
+			const prompt = theme.fg("toolTitle", theme.bold("$ "));
+			const lines = formatBashCommand(args.command);
+			// Collapsed: show the first lines only. Truncate BEFORE highlighting, so the slice never cuts ANSI escape sequences.
+			const shown = context.expanded
+				? lines
+				: lines.slice(0, BASH_COLLAPSED_LINES).map(({ text, start }) => ({
+						text: text.length <= BASH_LINE_WIDTH ? text : `${text.slice(0, BASH_LINE_WIDTH - 3)}...`,
+						start,
+					}));
+			// Highlight all lines together, so multi-line strings keep their colors.
+			// Each statement gets its own "$ ". Continuation lines align under the command.
+			const highlighted = highlightCode(shown.map((line) => line.text).join("\n"), "bash");
+			let text = highlighted.map((line, index) => (shown[index]?.start ? prompt : BASH_INDENT) + line).join("\n");
 			if (args.timeout) {
 				text += theme.fg("dim", ` (timeout: ${args.timeout}s)`);
+			}
+			const hidden = lines.length - shown.length;
+			if (hidden > 0) {
+				text += `\n${BASH_INDENT}${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 			}
 			return new Text(text, 0, 0);
 		},

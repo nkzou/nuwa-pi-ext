@@ -8,26 +8,35 @@ import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
 const prettierBabel = await import("prettier/plugins/babel");
 const prettierEstree = await import("prettier/plugins/estree");
 const prettierStandalone = await import("prettier/standalone");
+const unbash = await import("unbash");
 const source = stripTypeScriptTypes(
 	fs.readFileSync(new URL("../extensions/compact-tool-renderer.ts", import.meta.url), "utf8"),
 );
 
-const toolDefinition = () => ({ name: "stub", parameters: {}, execute: async () => ({ content: [] }) });
+const toolDefinition = (name) => () => ({ name, parameters: {}, execute: async () => ({ content: [] }) });
 
 async function load() {
 	const context = createContext({ process: { cwd: () => "/tmp" }, console });
 	const dependencies = {
 		"@earendil-works/pi-coding-agent": {
-			createBashToolDefinition: toolDefinition,
-			createEditToolDefinition: toolDefinition,
-			createReadToolDefinition: toolDefinition,
-			createWriteToolDefinition: toolDefinition,
+			createBashToolDefinition: toolDefinition("bash"),
+			createEditToolDefinition: toolDefinition("edit"),
+			createReadToolDefinition: toolDefinition("read"),
+			createWriteToolDefinition: toolDefinition("write"),
 			highlightCode: (code) => code.split("\n"),
+			keyHint: (_binding, description) => `<key> ${description}`,
 		},
-		"@earendil-works/pi-tui": { Text: class {} },
+		"@earendil-works/pi-tui": {
+			Text: class {
+				constructor(text) {
+					this.text = text;
+				}
+			},
+		},
 		"prettier/plugins/babel": { ...prettierBabel },
 		"prettier/plugins/estree": { ...prettierEstree },
 		"prettier/standalone": { format: prettierStandalone.format },
+		unbash: { parse: unbash.parse },
 	};
 	const module = new SourceTextModule(source, { context });
 	await module.link((specifier) => {
@@ -44,8 +53,22 @@ async function load() {
 	await module.evaluate();
 
 	const resolvers = [];
-	module.namespace.default({ registerTool: () => {}, registerToolRenderer: (r) => resolvers.push(r) });
-	return { format: module.namespace.formatCodemodeScript, resolvers };
+	const tools = {};
+	module.namespace.default({
+		registerTool: (tool) => (tools[tool.name] = tool),
+		registerToolRenderer: (r) => resolvers.push(r),
+	});
+	return {
+		format: module.namespace.formatCodemodeScript,
+		// Render lines as the bash row does: "$ " for a statement start, else an indent.
+		formatBash: (command, width) =>
+			module.namespace
+				.formatBashCommand(command, width)
+				.map((line) => (line.start ? "$ " : "  ") + line.text)
+				.join("\n"),
+		resolvers,
+		tools,
+	};
 }
 
 // Stub of the built-in renderers. It records the args that renderCall gets.
@@ -131,4 +154,114 @@ test("resolver leaves other tools unchanged", async () => {
 	const { renderers } = stubRenderers();
 	assert.equal(resolvers[0]("bash", () => renderers), renderers);
 	assert.equal(resolvers[0]("codemode", () => undefined), undefined);
+});
+
+const COMMIT =
+	'cd ~/git/nuwa-pi-ext; git add -A && git commit -q -m "feat(renderer): format codemode script display" && git log --oneline -2';
+const COMMIT_LINES = [
+	"$ cd ~/git/nuwa-pi-ext",
+	"$ git add -A &&",
+	'    git commit -q -m "feat(renderer): format codemode script display" &&',
+	"    git log --oneline -2",
+];
+
+test("formatBashCommand keeps commands that fit on one line", async () => {
+	const { formatBash } = await load();
+	assert.equal(formatBash("cd foo && ls; pwd"), "$ cd foo && ls; pwd");
+	assert.equal(formatBash(COMMIT, 10_000), `$ ${COMMIT}`);
+});
+
+test("formatBashCommand splits statements and && chains", async () => {
+	const { formatBash } = await load();
+	assert.equal(formatBash(COMMIT), COMMIT_LINES.join("\n"));
+});
+
+test("formatBashCommand marks statement starts in multi-line commands", async () => {
+	const { formatBash } = await load();
+	const command = [
+		"cd foo",
+		"  ls -la \\",
+		"  --color",
+		"if true; then",
+		"  echo yes",
+		"fi",
+		"cat <<EOF",
+		"cd bar",
+		"EOF",
+	].join("\n");
+	assert.equal(
+		formatBash(command),
+		[
+			"$ cd foo",
+			"$   ls -la \\",
+			"    --color",
+			"$ if true; then",
+			"    echo yes",
+			"  fi",
+			"$ cat <<EOF",
+			"  cd bar",
+			"  EOF",
+		].join("\n"),
+	);
+	const unterminated = 'cd foo\necho "bar';
+	assert.equal(formatBash(unterminated), '$ cd foo\n  echo "bar');
+});
+
+test("formatBashCommand does not split inside quotes, escapes, redirects, or loops", async () => {
+	const { formatBash } = await load();
+	const command =
+		`echo "a; b && c" || find . -name '*.ts' -exec rm {} \\; && ` +
+		`for f in *.ts; do echo "$f"; done && python3 -c 'import x; print(1)' 2>&1 | head -5 &`;
+	assert.equal(
+		formatBash(command),
+		[
+			'$ echo "a; b && c" ||',
+			"    find . -name '*.ts' -exec rm {} \\; &&",
+			'    for f in *.ts; do echo "$f"; done &&',
+			"    python3 -c 'import x; print(1)' 2>&1 | head -5 &",
+		].join("\n"),
+	);
+});
+
+test("formatBashCommand splits a pipeline only if it is still too wide", async () => {
+	const { formatBash } = await load();
+	const command = `rg -n "${"x".repeat(40)}" extensions tests | sort | uniq -c | sort -rn | head -20`;
+	assert.equal(
+		formatBash(command),
+		[
+			`$ rg -n "${"x".repeat(40)}" extensions tests |`,
+			"    sort |",
+			"    uniq -c |",
+			"    sort -rn |",
+			"    head -20",
+		].join("\n"),
+	);
+});
+
+test("formatBashCommand keeps commands with parse errors or comments", async () => {
+	const { formatBash } = await load();
+	const unterminated = `echo "${"x".repeat(80)} && ls`;
+	assert.equal(formatBash(unterminated), `$ ${unterminated}`);
+	const comment = `${COMMIT} # show the result`;
+	assert.equal(formatBash(comment), `$ ${comment}`);
+});
+
+const theme = { fg: (_color, text) => text, bold: (text) => text };
+
+test("bash renderCall shows 5 lines when collapsed and all lines when expanded", async () => {
+	const { tools } = await load();
+	const render = (command, expanded) =>
+		tools.bash.renderCall({ command, timeout: 30 }, theme, { state: {}, expanded, executionStarted: false }).text;
+	const long = `${COMMIT}; git status --short; npm test; npm run lint`;
+	const longLines = [...COMMIT_LINES, "$ git status --short", "$ npm test", "$ npm run lint"];
+
+	assert.equal(
+		render(long, false),
+		[...longLines.slice(0, 4), "$ git status --short (timeout: 30s)", "  ... (2 more lines, <key> to expand)"].join(
+			"\n",
+		),
+	);
+	assert.equal(render(long, true), `${longLines.join("\n")} (timeout: 30s)`);
+	// 4 lines fit in the collapsed view, so no hint shows.
+	assert.equal(render(COMMIT, false), `${COMMIT_LINES.join("\n")} (timeout: 30s)`);
 });
