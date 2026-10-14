@@ -25,7 +25,13 @@
  *   pi -e ./compact-tool-renderer.ts
  */
 
-import type { BashToolDetails, EditToolDetails, ExtensionAPI, ReadToolDetails } from "@earendil-works/pi-coding-agent";
+import type {
+	BashToolDetails,
+	EditToolDetails,
+	ExtensionAPI,
+	ReadToolDetails,
+	ToolRenderers,
+} from "@earendil-works/pi-coding-agent";
 import {
 	createBashToolDefinition,
 	createEditToolDefinition,
@@ -34,6 +40,73 @@ import {
 	highlightCode,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import * as prettierBabel from "prettier/plugins/babel";
+import * as prettierEstree from "prettier/plugins/estree";
+import { format as prettierFormat } from "prettier/standalone";
+
+const CODEMODE_TOOL_NAME = "codemode";
+
+/**
+ * Pretty-print a codemode script for display. The babel parser accepts top-level
+ * `return`/`await` and keeps comments, so the `// @options:` line stays.
+ * If the script does not parse, return the input.
+ */
+export async function formatCodemodeScript(code: string): Promise<string> {
+	try {
+		const formatted = await prettierFormat(code, {
+			parser: "babel",
+			plugins: [prettierBabel, prettierEstree],
+			printWidth: 80,
+		});
+		return formatted.trimEnd();
+	} catch {
+		return code;
+	}
+}
+
+interface FormatCache {
+	formatSource?: string;
+	formatOutput?: string;
+}
+
+/**
+ * Return the formatted script when it is ready, otherwise the raw script.
+ * Prettier is async and renderCall is sync: start the format once per source, then redraw.
+ * Partial scripts do not parse, so wait until the arguments are complete.
+ */
+function formatCached(state: FormatCache, code: string, argsComplete: boolean, invalidate: () => void): string {
+	if (!argsComplete) return code;
+	if (state.formatSource !== code) {
+		state.formatSource = code;
+		state.formatOutput = undefined;
+		void formatCodemodeScript(code).then((formatted) => {
+			if (state.formatSource !== code) return;
+			state.formatOutput = formatted;
+			if (formatted !== code) invalidate();
+		});
+	}
+	return state.formatOutput ?? code;
+}
+
+/** Wrap the codemode renderers so the call shows the formatted script. Other tools pass through. */
+export function resolveCodemodeRenderers(
+	toolName: string,
+	next: () => ToolRenderers | undefined,
+): ToolRenderers | undefined {
+	const base = next();
+	if (toolName !== CODEMODE_TOOL_NAME || !base?.renderCall) return base;
+	const renderCall = base.renderCall;
+	return {
+		...base,
+		renderCall(args, theme, context) {
+			const code = (args as { code?: unknown } | undefined)?.code;
+			if (typeof code !== "string") return renderCall(args, theme, context);
+			const state = context.state as FormatCache;
+			const formatted = formatCached(state, code, context.argsComplete, context.invalidate);
+			return renderCall({ ...(args as object), code: formatted }, theme, context);
+		},
+	};
+}
 
 function formatDuration(ms: number): string {
 	const seconds = ms / 1000;
@@ -47,6 +120,11 @@ function formatDuration(ms: number): string {
 
 export default function (pi: ExtensionAPI) {
 	const cwd = process.cwd();
+
+	// --- Codemode tool: format the script before the built-in renderer highlights it ---
+	// Use a renderer resolver, not registerTool(). isCodemodeTool() compares the schema object,
+	// so a re-registered codemode tool would stop working as codemode.
+	pi.registerToolRenderer(resolveCodemodeRenderers);
 
 	// --- Read tool: show path and line count ---
 	const originalRead = createReadToolDefinition(cwd);
