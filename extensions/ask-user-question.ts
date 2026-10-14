@@ -5,6 +5,8 @@
  * rpiv-config/rpiv-i18n dependencies, i18n locales, external editor, RPC
  * dialog fallback, session events, collapse key, global notes.
  *
+ * Added here: the `n` key adds a note to the answer of the current question.
+ *
  * Kept from the original:
  * - Tool name, schema, and limits (4 questions, 2-4 options, header <= 16, label <= 60)
  * - Runtime validation (duplicates, reserved labels "Other"/"Type something."/"Next")
@@ -116,7 +118,7 @@ type OptionData = Static<typeof OptionSchema>;
 type QuestionData = Static<typeof QuestionSchema>;
 type QuestionParams = Static<typeof QuestionParamsSchema>;
 
-// --- Answer types (mirror tool/types.ts, notes dropped) ---
+// --- Answer types (mirror tool/types.ts) ---
 
 interface QuestionAnswer {
 	questionIndex: number;
@@ -125,6 +127,8 @@ interface QuestionAnswer {
 	answer: string | null;
 	selected?: string[];
 	preview?: string;
+	/** Free text the user adds with the `n` key. */
+	notes?: string;
 }
 
 interface QuestionnaireResult {
@@ -205,6 +209,7 @@ function formatAnswerScalar(a: QuestionAnswer): string {
 function buildAnswerSegment(a: QuestionAnswer): string {
 	const parts: string[] = [`"${a.question}"="${formatAnswerScalar(a)}"`];
 	if (a.preview && a.preview.length > 0) parts.push(`selected preview: ${a.preview}`);
+	if (a.notes && a.notes.length > 0) parts.push(`user notes: ${a.notes}`);
 	return `${parts.join(". ")}.`;
 }
 
@@ -303,9 +308,12 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 				// State
 				let currentTab = 0;
 				let rowIndex = 0;
-				let inputMode = false;
+				// What the inline editor is for: a custom answer ("Type something." row) or the notes of the current question.
+				let editing: "answer" | "notes" | null = null;
 				let cachedLines: string[] | undefined;
 				const answers = new Map<number, QuestionAnswer>();
+				// Notes per question tab. They attach to the answer at submit, so notes added before or after the answer both count.
+				const notesByTab = new Map<number, string>();
 				// Checked boxes per question tab, so switching tabs keeps the in-flight selection.
 				const toggledByTab = new Map<number, Set<string>>();
 
@@ -318,7 +326,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 					return checked;
 				}
 
-				// Inline editor for the "Type something." row
+				// Inline editor for the "Type something." row and for notes
 				const editorTheme: EditorTheme = {
 					borderColor: (s) => theme.fg("accent", s),
 					selectList: {
@@ -337,7 +345,16 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 				}
 
 				function submit(cancelled: boolean) {
-					done({ answers: Array.from(answers.values()), cancelled });
+					const list = Array.from(answers.values()).map((a) => {
+						const notes = notesByTab.get(a.questionIndex);
+						return notes ? { ...a, notes } : a;
+					});
+					done({ answers: list, cancelled });
+				}
+
+				function stopEditing() {
+					editing = null;
+					editor.setText("");
 				}
 
 				function currentQuestion(): QuestionData | undefined {
@@ -370,23 +387,28 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 					const q = currentQuestion();
 					if (!q) return;
 					const trimmed = value.trim();
+					if (editing === "notes") {
+						// An empty note removes the note.
+						if (trimmed) notesByTab.set(currentTab, trimmed);
+						else notesByTab.delete(currentTab);
+						stopEditing();
+						refresh();
+						return;
+					}
 					if (!trimmed) {
-						inputMode = false;
-						editor.setText("");
+						stopEditing();
 						refresh();
 						return;
 					}
 					recordAnswer({ questionIndex: currentTab, question: q.question, kind: "custom", answer: trimmed });
-					inputMode = false;
-					editor.setText("");
+					stopEditing();
 					advanceAfterAnswer();
 				};
 
 				function handleInput(data: string) {
-					if (inputMode) {
+					if (editing) {
 						if (matchesKey(data, Key.escape)) {
-							inputMode = false;
-							editor.setText("");
+							stopEditing();
 							refresh();
 							return;
 						}
@@ -420,6 +442,14 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 						return;
 					}
 
+					// n: add or change the notes of the current question
+					if (matchesKey(data, "n")) {
+						editing = "notes";
+						editor.setText(notesByTab.get(currentTab) ?? "");
+						refresh();
+						return;
+					}
+
 					if (matchesKey(data, Key.up)) {
 						rowIndex = Math.max(0, rowIndex - 1);
 						refresh();
@@ -446,7 +476,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 
 					if (matchesKey(data, Key.enter) && row) {
 						if (row.kind === "other") {
-							inputMode = true;
+							editing = "answer";
 							editor.setText("");
 							refresh();
 							return;
@@ -487,7 +517,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 					const renderWidth = Math.max(1, width);
 					const q = currentQuestion();
 					const rows = currentRows();
-					const withPreview = currentTab < questions.length && hasPreviewByTab[currentTab] && !inputMode;
+					const withPreview = currentTab < questions.length && hasPreviewByTab[currentTab] && !editing;
 
 					// Split widths for preview layout
 					const optionWidth = withPreview ? Math.max(20, Math.min(44, Math.floor(renderWidth * 0.42))) : renderWidth;
@@ -536,6 +566,10 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 							} else {
 								lines.push(...wrapPlain(`  ${theme.fg("muted", `${header}: `)}${theme.fg("dim", "—")}`, renderWidth));
 							}
+							const notes = notesByTab.get(i);
+							if (notes) {
+								lines.push(...wrapPlain(`    ${theme.fg("muted", "Notes: ")}${theme.fg("text", notes)}`, renderWidth));
+							}
 						}
 						lines.push("");
 						if (allAnswered()) {
@@ -565,8 +599,9 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 							const prefix = selected ? theme.fg("accent", "> ") : "  ";
 							const check =
 								row.kind === "option" && q.multiSelect === true ? (toggles().has(row.label) ? theme.fg("success", "[x] ") : theme.fg("dim", "[ ] ")) : "";
-							const label = `${num}. ${row.label}${row.kind === "other" && inputMode ? " ✎" : ""}`;
-							const color = selected || (row.kind === "other" && inputMode) ? "accent" : "text";
+							const typing = row.kind === "other" && editing === "answer";
+							const label = `${num}. ${row.label}${typing ? " ✎" : ""}`;
+							const color = selected || typing ? "accent" : "text";
 							const text = `${prefix}${check}${theme.fg(color, label)}`;
 
 							const prefixWidth = 2 + visibleWidth(check);
@@ -607,23 +642,32 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 							lines.push(...optionLines);
 						}
 
-						if (inputMode) {
+						const notes = notesByTab.get(currentTab);
+						if (notes && editing !== "notes") {
 							lines.push("");
-							lines.push(...wrapPlain(theme.fg("muted", "  Your answer:"), renderWidth));
+							lines.push(...wrapPlain(`  ${theme.fg("muted", "Notes: ")}${theme.fg("text", notes)}`, renderWidth));
+						}
+
+						if (editing) {
+							lines.push("");
+							const prompt = editing === "notes" ? "  Your notes:" : "  Your answer:";
+							lines.push(...wrapPlain(theme.fg("muted", prompt), renderWidth));
 							for (const line of editor.render(Math.max(1, renderWidth - 2))) {
 								lines.push(` ${line}`);
 							}
 						}
 
 						lines.push("");
-						if (inputMode) {
+						if (editing === "notes") {
+							lines.push(...wrapPlain(theme.fg("dim", "  Enter save (empty removes) • Esc back to options"), renderWidth));
+						} else if (editing === "answer") {
 							lines.push(...wrapPlain(theme.fg("dim", "  Enter submit • Esc back to options"), renderWidth));
 						} else {
 							const help = q.multiSelect === true
-								? "  ↑↓ move • Space toggle • Enter submit • Tab/←→ switch question • Esc cancel"
+								? "  ↑↓ move • Space toggle • Enter submit • n notes • Tab/←→ switch question • Esc cancel"
 								: isMulti
-									? "  ↑↓ navigate • Enter select • Tab/←→ switch question • Esc cancel"
-									: "  ↑↓ navigate • Enter select • Esc cancel";
+									? "  ↑↓ navigate • Enter select • n notes • Tab/←→ switch question • Esc cancel"
+									: "  ↑↓ navigate • Enter select • n notes • Esc cancel";
 							lines.push(...wrapPlain(theme.fg("dim", help), renderWidth));
 						}
 						lines.push(theme.fg("accent", "─".repeat(renderWidth)));
@@ -676,6 +720,12 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 				return new Text(theme.fg("warning", "Declined"), 0, 0);
 			}
 			const lines = details.answers.map((a) => {
+				const line = formatResultLine(a);
+				return a.notes ? `${line}\n  ${theme.fg("muted", "notes: ")}${theme.fg("text", a.notes)}` : line;
+			});
+			return new Text(lines.join("\n"), 0, 0);
+
+			function formatResultLine(a: QuestionAnswer): string {
 				if (a.kind === "custom") {
 					return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.question.slice(0, 40))}: ${theme.fg("muted", "(wrote) ")}${theme.fg("text", a.answer ?? NO_INPUT_PLACEHOLDER)}`;
 				}
@@ -684,8 +734,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 					return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.question.slice(0, 40))}: ${theme.fg("text", sel)}`;
 				}
 				return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.question.slice(0, 40))}: ${theme.fg("text", a.answer ?? NO_INPUT_PLACEHOLDER)}`;
-			});
-			return new Text(lines.join("\n"), 0, 0);
+			}
 		},
 	});
 }
