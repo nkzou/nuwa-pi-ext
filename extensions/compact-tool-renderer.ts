@@ -40,7 +40,7 @@ import {
 	highlightCode,
 	keyHint,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { type Component, Text } from "@earendil-works/pi-tui";
 import * as prettierBabel from "prettier/plugins/babel";
 import * as prettierEstree from "prettier/plugins/estree";
 import { format as prettierFormat } from "prettier/standalone";
@@ -182,6 +182,81 @@ export function resolveCodemodeRenderers(
 	};
 }
 
+type BashTheme = Parameters<NonNullable<ToolRenderers["renderCall"]>>[1];
+
+/**
+ * The bash call row. The layout width is the smaller of BASH_LINE_WIDTH and the viewport width
+ * less the "$ " prompt, so the command splits for narrow terminals too.
+ */
+class BashCallView implements Component {
+	private readonly args: { command: string; timeout?: number };
+	private readonly theme: BashTheme;
+	private readonly expanded: boolean;
+	private cachedWidth?: number;
+	private cachedLines?: string[];
+
+	constructor(args: { command: string; timeout?: number }, theme: BashTheme, expanded: boolean) {
+		this.args = args;
+		this.theme = theme;
+		this.expanded = expanded;
+	}
+
+	invalidate(): void {
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+	}
+
+	render(width: number): string[] {
+		if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
+		const text = renderBashCall(this.args, this.theme, this.expanded, bashLineWidth(width));
+		this.cachedWidth = width;
+		this.cachedLines = new Text(text, 0, 0).render(width);
+		return this.cachedLines;
+	}
+}
+
+/** The smaller of BASH_LINE_WIDTH and the viewport width less the prompt. Never below 1. */
+export function bashLineWidth(viewportWidth: number): number {
+	return Math.max(1, Math.min(BASH_LINE_WIDTH, viewportWidth - BASH_INDENT.length));
+}
+
+export function renderBashCall(
+	args: { command: string; timeout?: number },
+	theme: BashTheme,
+	expanded: boolean,
+	width: number,
+): string {
+	const prompt = theme.fg("toolTitle", theme.bold("$ "));
+	// While the arguments stream in, the command can be missing or partial.
+	const command = typeof args?.command === "string" ? args.command : "";
+	let lines: BashLine[];
+	try {
+		lines = formatBashCommand(command, width);
+	} catch {
+		// render() runs outside the guard that pi puts around renderCall(). Never throw from here.
+		lines = command.split("\n").map((text, index) => ({ text, start: index === 0 }));
+	}
+	// Collapsed: show the first lines only. Truncate BEFORE highlighting, so the slice never cuts ANSI escape sequences.
+	const shown = expanded
+		? lines
+		: lines.slice(0, BASH_COLLAPSED_LINES).map(({ text, start }) => ({
+				text: text.length <= width ? text : `${text.slice(0, Math.max(0, width - 3))}...`,
+				start,
+			}));
+	// Highlight all lines together, so multi-line strings keep their colors.
+	// Each statement gets its own "$ ". Continuation lines align under the command.
+	const highlighted = highlightCode(shown.map((line) => line.text).join("\n"), "bash");
+	let text = highlighted.map((line, index) => (shown[index]?.start ? prompt : BASH_INDENT) + line).join("\n");
+	if (args.timeout) {
+		text += theme.fg("dim", ` (timeout: ${args.timeout}s)`);
+	}
+	const hidden = lines.length - shown.length;
+	if (hidden > 0) {
+		text += `\n${BASH_INDENT}${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+	}
+	return text;
+}
+
 function formatDuration(ms: number): string {
 	const seconds = ms / 1000;
 	if (seconds < 60) return `${seconds.toFixed(1)}s`;
@@ -264,27 +339,7 @@ export default function (pi: ExtensionAPI) {
 				state.startedAt = Date.now();
 				state.endedAt = undefined;
 			}
-			const prompt = theme.fg("toolTitle", theme.bold("$ "));
-			const lines = formatBashCommand(args.command);
-			// Collapsed: show the first lines only. Truncate BEFORE highlighting, so the slice never cuts ANSI escape sequences.
-			const shown = context.expanded
-				? lines
-				: lines.slice(0, BASH_COLLAPSED_LINES).map(({ text, start }) => ({
-						text: text.length <= BASH_LINE_WIDTH ? text : `${text.slice(0, BASH_LINE_WIDTH - 3)}...`,
-						start,
-					}));
-			// Highlight all lines together, so multi-line strings keep their colors.
-			// Each statement gets its own "$ ". Continuation lines align under the command.
-			const highlighted = highlightCode(shown.map((line) => line.text).join("\n"), "bash");
-			let text = highlighted.map((line, index) => (shown[index]?.start ? prompt : BASH_INDENT) + line).join("\n");
-			if (args.timeout) {
-				text += theme.fg("dim", ` (timeout: ${args.timeout}s)`);
-			}
-			const hidden = lines.length - shown.length;
-			if (hidden > 0) {
-				text += `\n${BASH_INDENT}${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-			}
-			return new Text(text, 0, 0);
+			return new BashCallView(args, theme, context.expanded);
 		},
 
 		renderResult(result, { expanded, isPartial }, theme, context) {

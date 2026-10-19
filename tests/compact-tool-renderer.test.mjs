@@ -31,6 +31,9 @@ async function load() {
 				constructor(text) {
 					this.text = text;
 				}
+				render() {
+					return this.text.split("\n");
+				}
 			},
 		},
 		"prettier/plugins/babel": { ...prettierBabel },
@@ -250,8 +253,10 @@ const theme = { fg: (_color, text) => text, bold: (text) => text };
 
 test("bash renderCall shows 5 lines when collapsed and all lines when expanded", async () => {
 	const { tools } = await load();
-	const render = (command, expanded) =>
-		tools.bash.renderCall({ command, timeout: 30 }, theme, { state: {}, expanded, executionStarted: false }).text;
+	const render = (command, expanded, width = 200) =>
+		tools.bash.renderCall({ command, timeout: 30 }, theme, { state: {}, expanded, executionStarted: false })
+			.render(width)
+			.join("\n");
 	const long = `${COMMIT}; git status --short; npm test; npm run lint`;
 	const longLines = [...COMMIT_LINES, "$ git status --short", "$ npm test", "$ npm run lint"];
 
@@ -264,4 +269,22 @@ test("bash renderCall shows 5 lines when collapsed and all lines when expanded",
 	assert.equal(render(long, true), `${longLines.join("\n")} (timeout: 30s)`);
 	// 4 lines fit in the collapsed view, so no hint shows.
 	assert.equal(render(COMMIT, false), `${COMMIT_LINES.join("\n")} (timeout: 30s)`);
+});
+
+test("bash renderCall uses the smaller of 80 and the viewport width", async () => {
+	const { tools } = await load();
+	const render = (command, width) =>
+		tools.bash.renderCall({ command }, theme, { state: {}, expanded: true, executionStarted: false }).render(width).join("\n");
+	const command = "git status --short && npm test";
+	// Fits in 80 columns: one line on a wide viewport.
+	assert.equal(render(command, 200), `$ ${command}`);
+	// A 20-column viewport leaves 18 columns after the prompt, so the command splits.
+	assert.equal(render(command, 20), ["$ git status --short &&", "    npm test"].join("\n"));
+});
+
+test("bash renderCall does not throw while the command streams in", async () => {
+	const { tools } = await load();
+	const context = { state: {}, expanded: false, executionStarted: false };
+	assert.equal(tools.bash.renderCall({}, theme, context).render(80).join("\n"), "$ ");
+	assert.equal(tools.bash.renderCall({ command: undefined }, theme, context).render(80).join("\n"), "$ ");
 });
