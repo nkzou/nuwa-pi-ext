@@ -18,5 +18,5 @@ To try the package for one session, run `pi -e ./nuwa-pi-ext`.
 
 ## Development
 
-1. Run `npm install`.
-2. Run `npm run check`. This command does the type check and runs the tests.
+1. Run `bun install`. The `bunfig.toml` file blocks package versions that are less than 1 week old.
+2. Run `bun run check`. This command does the type check and runs the tests.
