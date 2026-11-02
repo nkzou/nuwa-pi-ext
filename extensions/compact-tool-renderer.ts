@@ -16,6 +16,8 @@
  *   and override only their renderers
  * - renderCall() controls what's shown when the tool is invoked
  * - renderResult() controls what's shown after execution completes
+ * - renderCall() shows the raw arguments while they stream in, and applies the compact formatting
+ *   only after the call is complete (context.argsComplete)
  * - renderShell: "self" lets a tool render its own outer shell instead of
  *   using the default boxed shell from ToolExecutionComponent
  * - The `expanded` flag in renderResult indicates whether the user has
@@ -50,6 +52,20 @@ const CODEMODE_TOOL_NAME = "codemode";
 const BASH_LINE_WIDTH = 80;
 const BASH_COLLAPSED_LINES = 5;
 const BASH_INDENT = "  ";
+
+/**
+ * Whether the compact formatting applies. While the arguments stream in, renderers show the raw
+ * argument text instead: a half path or an unterminated command has nothing to lay out yet.
+ */
+function isFormatted(context: { argsComplete: boolean }): boolean {
+	return context.argsComplete;
+}
+
+/** The call row while the arguments stream in: the tool name and the raw argument text. */
+function streamingCall(name: string, value: unknown, theme: BashTheme): Component {
+	const raw = typeof value === "string" ? value : "";
+	return new Text(theme.fg("toolTitle", theme.bold(`${name} `)) + theme.fg("toolOutput", raw), 0, 0);
+}
 
 /** One displayed line of a bash command. `start` marks the first line of a top-level statement. */
 export interface BashLine {
@@ -186,19 +202,27 @@ type BashTheme = Parameters<NonNullable<ToolRenderers["renderCall"]>>[1];
 
 /**
  * The bash call row. The layout width is the smaller of BASH_LINE_WIDTH and the viewport width
- * less the "$ " prompt, so the command splits for narrow terminals too.
+ * less the "$ " prompt, so the command splits for narrow terminals too. `formatted` false keeps
+ * the raw command on one line, which is what shows while the command streams in.
  */
 class BashCallView implements Component {
 	private readonly args: { command: string; timeout?: number };
 	private readonly theme: BashTheme;
 	private readonly expanded: boolean;
+	private readonly formatted: boolean;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
 
-	constructor(args: { command: string; timeout?: number }, theme: BashTheme, expanded: boolean) {
+	constructor(
+		args: { command: string; timeout?: number },
+		theme: BashTheme,
+		expanded: boolean,
+		formatted: boolean,
+	) {
 		this.args = args;
 		this.theme = theme;
 		this.expanded = expanded;
+		this.formatted = formatted;
 	}
 
 	invalidate(): void {
@@ -208,7 +232,7 @@ class BashCallView implements Component {
 
 	render(width: number): string[] {
 		if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
-		const text = renderBashCall(this.args, this.theme, this.expanded, bashLineWidth(width));
+		const text = renderBashCall(this.args, this.theme, this.expanded, bashLineWidth(width), this.formatted);
 		this.cachedWidth = width;
 		this.cachedLines = new Text(text, 0, 0).render(width);
 		return this.cachedLines;
@@ -225,10 +249,13 @@ export function renderBashCall(
 	theme: BashTheme,
 	expanded: boolean,
 	width: number,
+	formatted = true,
 ): string {
 	const prompt = theme.fg("toolTitle", theme.bold("$ "));
 	// While the arguments stream in, the command can be missing or partial.
 	const command = typeof args?.command === "string" ? args.command : "";
+	// A partial command has nothing to lay out: no statement split, no collapse, no highlight.
+	if (!formatted) return prompt + command;
 	let lines: BashLine[];
 	try {
 		lines = formatBashCommand(command, width);
@@ -280,7 +307,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...originalRead,
 
-		renderCall(args, theme, _context) {
+		renderCall(args, theme, context) {
+			if (!isFormatted(context)) return streamingCall("read", args?.path, theme);
 			let text = theme.fg("toolTitle", theme.bold("read "));
 			text += theme.fg("accent", args.path);
 			if (args.offset || args.limit) {
@@ -339,7 +367,8 @@ export default function (pi: ExtensionAPI) {
 				state.startedAt = Date.now();
 				state.endedAt = undefined;
 			}
-			return new BashCallView(args, theme, context.expanded);
+			if (!isFormatted(context)) return new BashCallView(args, theme, context.expanded, false);
+			return new BashCallView(args, theme, context.expanded, true);
 		},
 
 		renderResult(result, { expanded, isPartial }, theme, context) {
@@ -412,7 +441,8 @@ export default function (pi: ExtensionAPI) {
 		...originalEdit,
 		renderShell: "default",
 
-		renderCall(args, theme, _context) {
+		renderCall(args, theme, context) {
+			if (!isFormatted(context)) return streamingCall("edit", args?.path, theme);
 			let text = theme.fg("toolTitle", theme.bold("edit "));
 			text += theme.fg("accent", args.path);
 			return new Text(text, 0, 0);
@@ -469,7 +499,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...originalWrite,
 
-		renderCall(args, theme, _context) {
+		renderCall(args, theme, context) {
+			if (!isFormatted(context)) return streamingCall("write", args?.path, theme);
 			let text = theme.fg("toolTitle", theme.bold("write "));
 			text += theme.fg("accent", args.path);
 			const lineCount = args.content.split("\n").length;

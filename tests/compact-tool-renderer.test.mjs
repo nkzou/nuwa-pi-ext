@@ -98,7 +98,7 @@ const FORMATTED = [
 function renderContext(argsComplete = true) {
 	let redraw;
 	const redrawn = new Promise((resolve) => (redraw = resolve));
-	return { context: { state: {}, argsComplete, invalidate: () => redraw() }, redrawn };
+	return { context: { state: {}, argsComplete, isError: false, invalidate: () => redraw() }, redrawn };
 }
 
 test("formatCodemodeScript splits brackets that pass 80 columns", async () => {
@@ -251,10 +251,56 @@ test("formatBashCommand keeps commands with parse errors or comments", async () 
 
 const theme = { fg: (_color, text) => text, bold: (text) => text };
 
+/** Complete arguments for one call of each tool. */
+const CALL_ARGS = { path: "a.ts", command: "ls", content: "hello", edits: [{ oldText: "a", newText: "b" }] };
+
+/** Fake renderCall context for a tool row that has not started execution. */
+const callContext = (argsComplete, expanded = false) => ({
+	state: {},
+	expanded,
+	executionStarted: false,
+	argsComplete,
+	isError: false,
+});
+
+test("renderCall shows the raw call while the arguments stream in", async () => {
+	const { tools } = await load();
+	const render = (name, args = CALL_ARGS) =>
+		tools[name].renderCall(args, theme, callContext(false)).render(80).join("\n");
+	assert.equal(render("read"), "read a.ts");
+	assert.equal(render("bash"), "$ ls");
+	assert.equal(render("edit"), "edit a.ts");
+	assert.equal(render("write"), "write a.ts");
+	// A partial argument draws as written, and a missing one does not throw.
+	assert.equal(render("read", { path: "pack", offset: 5, limit: 10 }), "read pack");
+	assert.equal(render("bash", { command: "git stat" }), "$ git stat");
+	assert.equal(render("write", {}), "write ");
+});
+
+test("renderCall formats the call after the arguments are complete", async () => {
+	const { tools } = await load();
+	const render = (name, args = CALL_ARGS) =>
+		tools[name].renderCall(args, theme, callContext(true)).render(80).join("\n");
+	assert.equal(render("read"), "read a.ts");
+	assert.equal(render("read", { path: "a.ts", offset: 5, limit: 10 }), "read a.ts (offset=5, limit=10)");
+	assert.equal(render("bash"), "$ ls");
+	assert.equal(render("edit"), "edit a.ts");
+	assert.equal(render("write"), "write a.ts (1 lines)");
+});
+
+test("bash renderCall splits the command only after it is complete", async () => {
+	const { tools } = await load();
+	const render = (argsComplete) =>
+		tools.bash.renderCall({ command: COMMIT, timeout: 30 }, theme, callContext(argsComplete)).render(200).join("\n");
+	assert.equal(render(false), `$ ${COMMIT}`);
+	assert.equal(render(true), `${COMMIT_LINES.join("\n")} (timeout: 30s)`);
+});
+
 test("bash renderCall shows 5 lines when collapsed and all lines when expanded", async () => {
 	const { tools } = await load();
 	const render = (command, expanded, width = 200) =>
-		tools.bash.renderCall({ command, timeout: 30 }, theme, { state: {}, expanded, executionStarted: false })
+		tools.bash
+			.renderCall({ command, timeout: 30 }, theme, callContext(true, expanded))
 			.render(width)
 			.join("\n");
 	const long = `${COMMIT}; git status --short; npm test; npm run lint`;
@@ -274,7 +320,7 @@ test("bash renderCall shows 5 lines when collapsed and all lines when expanded",
 test("bash renderCall uses the smaller of 80 and the viewport width", async () => {
 	const { tools } = await load();
 	const render = (command, width) =>
-		tools.bash.renderCall({ command }, theme, { state: {}, expanded: true, executionStarted: false }).render(width).join("\n");
+		tools.bash.renderCall({ command }, theme, callContext(true, true)).render(width).join("\n");
 	const command = "git status --short && npm test";
 	// Fits in 80 columns: one line on a wide viewport.
 	assert.equal(render(command, 200), `$ ${command}`);
@@ -282,9 +328,9 @@ test("bash renderCall uses the smaller of 80 and the viewport width", async () =
 	assert.equal(render(command, 20), ["$ git status --short &&", "    npm test"].join("\n"));
 });
 
-test("bash renderCall does not throw while the command streams in", async () => {
+test("bash renderCall shows the prompt when a complete call has no command", async () => {
 	const { tools } = await load();
-	const context = { state: {}, expanded: false, executionStarted: false };
+	const context = callContext(true);
 	assert.equal(tools.bash.renderCall({}, theme, context).render(80).join("\n"), "$ ");
 	assert.equal(tools.bash.renderCall({ command: undefined }, theme, context).render(80).join("\n"), "$ ");
 });
